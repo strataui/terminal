@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/strata_terminal",
+]
+
+[workspace.package]
+version = "0.1.0"
+authors = ["Strata Contributors"]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/strataui/terminal"
+homepage = "https://github.com/strataui/terminal"
+documentation = "https://docs.rs/strata-terminal"
+keywords = ["terminal", "pty", "vt100", "xterm", "strata"]
+categories = ["gui", "command-line-interface"]
+
+[workspace.dependencies]
+strata-dom = "0.1.4"
+strata-layout = "0.1.2"
+strata-macro = "0.1.4"
+strata-style = "0.1.2"
+strata-ui = "0.1.7"
+strata-ui-platform = "0.1.5"
+
+[profile.dev]
+opt-level = 1

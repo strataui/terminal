@@ -1,0 +1,39 @@
+[package]
+name = "strata-terminal"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Reusable VT100/xterm-256color terminal emulator, POSIX PTY backend, and interactive Strata UI terminal widget"
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[lib]
+name = "strata_terminal"
+path = "src/lib.rs"
+
+[features]
+default = ["widget"]
+widget = [
+    "dep:strata-dom",
+    "dep:strata-layout",
+    "dep:strata-macro",
+    "dep:strata-style",
+]
+
+[dependencies]
+strata-dom = { workspace = true, optional = true }
+strata-layout = { workspace = true, optional = true }
+strata-macro = { workspace = true, optional = true }
+strata-style = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+strata-ui = { workspace = true }
+strata-ui-platform = { workspace = true }
