@@ -7,7 +7,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::emulator::{TerminalEmulator, TerminalSnapshot, DEFAULT_MAX_SCROLLBACK};
+use crate::emulator::{
+    TerminalEmulator, TerminalSearchMatch, TerminalSearchOptions, TerminalSelection,
+    TerminalSnapshot, DEFAULT_MAX_SCROLLBACK,
+};
 use crate::profile::TerminalProfile;
 
 /// Configurable spawn options for [`PtyTerminal::spawn_with_options`].
@@ -51,6 +54,9 @@ pub struct PtyTerminal {
     emulator: Arc<Mutex<TerminalEmulator>>,
     revision: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
+    read_only: Arc<AtomicBool>,
+    scroll_on_output: Arc<AtomicBool>,
+    scroll_on_keystroke: Arc<AtomicBool>,
     headless_echo: bool,
     #[cfg(unix)]
     writer: Option<Arc<Mutex<std::fs::File>>>,
@@ -95,6 +101,9 @@ impl PtyTerminal {
                 emulator: emu,
                 revision: Arc::new(AtomicU64::new(1)),
                 alive: Arc::new(AtomicBool::new(false)),
+                read_only: Arc::new(AtomicBool::new(false)),
+                scroll_on_output: Arc::new(AtomicBool::new(false)),
+                scroll_on_keystroke: Arc::new(AtomicBool::new(true)),
                 headless_echo: false,
             })
         }
@@ -113,6 +122,9 @@ impl PtyTerminal {
             emulator: emu,
             revision: Arc::new(AtomicU64::new(1)),
             alive: Arc::new(AtomicBool::new(true)),
+            read_only: Arc::new(AtomicBool::new(false)),
+            scroll_on_output: Arc::new(AtomicBool::new(false)),
+            scroll_on_keystroke: Arc::new(AtomicBool::new(true)),
             headless_echo: local_echo,
             #[cfg(unix)]
             writer: None,
@@ -129,8 +141,13 @@ impl PtyTerminal {
         if bytes.is_empty() {
             return Vec::new();
         }
+        let scroll_out = self.scroll_on_output.load(Ordering::Acquire);
         let replies = if let Ok(mut emu) = self.emulator.lock() {
-            emu.process_bytes(bytes)
+            let r = emu.process_bytes(bytes);
+            if scroll_out {
+                emu.scroll_to_bottom();
+            }
+            r
         } else {
             Vec::new()
         };
@@ -280,11 +297,15 @@ impl PtyTerminal {
         )));
         let revision = Arc::new(AtomicU64::new(1));
         let alive = Arc::new(AtomicBool::new(true));
+        let read_only = Arc::new(AtomicBool::new(false));
+        let scroll_on_output = Arc::new(AtomicBool::new(false));
+        let scroll_on_keystroke = Arc::new(AtomicBool::new(true));
         let writer = Arc::new(Mutex::new(writer_file));
 
         let emu_bg = Arc::clone(&emulator);
         let rev_bg = Arc::clone(&revision);
         let alive_bg = Arc::clone(&alive);
+        let scroll_out_bg = Arc::clone(&scroll_on_output);
         let writer_bg = Arc::clone(&writer);
 
         std::thread::Builder::new()
@@ -296,8 +317,13 @@ impl PtyTerminal {
                     match reader_file.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
+                            let scroll_out = scroll_out_bg.load(Ordering::Acquire);
                             let replies = if let Ok(mut emu) = emu_bg.lock() {
-                                emu.process_bytes(&buf[..n])
+                                let r = emu.process_bytes(&buf[..n]);
+                                if scroll_out {
+                                    emu.scroll_to_bottom();
+                                }
+                                r
                             } else {
                                 Vec::new()
                             };
@@ -326,6 +352,9 @@ impl PtyTerminal {
             emulator,
             revision,
             alive,
+            read_only,
+            scroll_on_output,
+            scroll_on_keystroke,
             headless_echo: false,
             writer: Some(writer),
             master_fd: Some(master_fd),
@@ -343,13 +372,47 @@ impl PtyTerminal {
         self.alive.load(Ordering::Acquire)
     }
 
+    /// Returns whether this terminal currently blocks user input writes (`read-only` mode).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::Acquire)
+    }
+
+    /// Enables or disables read-only mode (blocks [`Self::write_bytes`] and [`Self::paste_text`]).
+    pub fn set_read_only(&self, read_only: bool) {
+        self.read_only.store(read_only, Ordering::Release);
+    }
+
+    /// Returns whether typing snaps the viewport to the live bottom.
+    pub fn scroll_on_keystroke(&self) -> bool {
+        self.scroll_on_keystroke.load(Ordering::Acquire)
+    }
+
+    /// Configures whether typing snaps the viewport to the live bottom (default `true`).
+    pub fn set_scroll_on_keystroke(&self, enabled: bool) {
+        self.scroll_on_keystroke.store(enabled, Ordering::Release);
+    }
+
+    /// Returns whether incoming PTY output snaps the viewport to the live bottom.
+    pub fn scroll_on_output(&self) -> bool {
+        self.scroll_on_output.load(Ordering::Acquire)
+    }
+
+    /// Configures whether incoming PTY output snaps the viewport to the live bottom (default `false`).
+    pub fn set_scroll_on_output(&self, enabled: bool) {
+        self.scroll_on_output.store(enabled, Ordering::Release);
+    }
+
     /// Writes raw input bytes to the PTY child process (or echoes locally in headless echo mode).
+    ///
+    /// Ignored when read-only mode is active or the session is no longer alive.
     pub fn write_bytes(&self, data: &[u8]) {
-        if data.is_empty() || !self.is_alive() {
+        if data.is_empty() || !self.is_alive() || self.is_read_only() {
             return;
         }
-        if let Ok(mut emu) = self.emulator.lock() {
-            emu.scroll_to_bottom();
+        if self.scroll_on_keystroke.load(Ordering::Acquire) {
+            if let Ok(mut emu) = self.emulator.lock() {
+                emu.scroll_to_bottom();
+            }
         }
         #[cfg(unix)]
         if let Some(ref writer) = self.writer {
@@ -365,8 +428,10 @@ impl PtyTerminal {
     }
 
     /// Pastes text cleanly into the shell, wrapping in bracketed paste markers when enabled.
+    ///
+    /// Ignored when read-only mode is active.
     pub fn paste_text(&self, text: &str) {
-        if text.is_empty() {
+        if text.is_empty() || self.is_read_only() {
             return;
         }
         let bracketed = self
@@ -421,10 +486,59 @@ impl PtyTerminal {
         self.revision.fetch_add(1, Ordering::Release);
     }
 
+    /// Soft Terminal Reset (`DECSTR`): resets modes, SGR attributes, and scroll margins without
+    /// wiping screen contents or scrollback.
+    pub fn soft_reset(&self) {
+        if let Ok(mut emu) = self.emulator.lock() {
+            emu.soft_reset();
+        }
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// Full Terminal Reset (`RIS`): exits alternate screen, clears screen + scrollback, and resets
+    /// all terminal modes and parser state.
+    pub fn hard_reset(&self) {
+        if let Ok(mut emu) = self.emulator.lock() {
+            emu.hard_reset();
+        }
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// Dynamically updates the scrollback history cap.
+    pub fn set_max_scrollback(&self, max_lines: usize) {
+        if let Ok(mut emu) = self.emulator.lock() {
+            emu.set_max_scrollback(max_lines);
+        }
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// Sets the foreground and background RGB colors answered to `OSC 10;?` / `OSC 11;?`.
+    pub fn set_osc_colors(&self, fg_rgb: (u8, u8, u8), bg_rgb: (u8, u8, u8)) {
+        if let Ok(mut emu) = self.emulator.lock() {
+            emu.set_osc_colors(fg_rgb, bg_rgb);
+        }
+    }
+
     /// Scrolls the viewport by `delta` lines (positive scrolls up into scrollback history).
     pub fn scroll_lines(&self, delta: isize) {
         if let Ok(mut emu) = self.emulator.lock() {
             emu.scroll_lines(delta);
+        }
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// Sets an absolute scrollback offset (`0` = live bottom).
+    pub fn set_scroll_offset(&self, offset: usize) {
+        if let Ok(mut emu) = self.emulator.lock() {
+            emu.set_scroll_offset(offset);
+        }
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// Scrolls the viewport so that `abs_row` is centered on screen.
+    pub fn scroll_to_abs_row(&self, abs_row: usize) {
+        if let Ok(mut emu) = self.emulator.lock() {
+            emu.scroll_to_abs_row(abs_row);
         }
         self.revision.fetch_add(1, Ordering::Release);
     }
@@ -450,6 +564,63 @@ impl PtyTerminal {
             .and_then(|e| e.title().map(str::to_string))
     }
 
+    pub fn icon_name(&self) -> Option<String> {
+        self.emulator
+            .lock()
+            .ok()
+            .and_then(|e| e.icon_name().map(str::to_string))
+    }
+
+    pub fn cwd(&self) -> Option<String> {
+        self.emulator
+            .lock()
+            .ok()
+            .and_then(|e| e.cwd().map(str::to_string))
+    }
+
+    pub fn bell_count(&self) -> u64 {
+        self.emulator
+            .lock()
+            .map(|e| e.bell_count())
+            .unwrap_or(0)
+    }
+
+    /// Searches across all scrollback + screen lines for `query`.
+    pub fn search_text(
+        &self,
+        query: &str,
+        options: TerminalSearchOptions,
+    ) -> Vec<TerminalSearchMatch> {
+        self.emulator
+            .lock()
+            .map(|e| e.search_text(query, options))
+            .unwrap_or_default()
+    }
+
+    /// Computes inclusive `(start_col, end_col)` of the word at `(abs_row, col)`.
+    pub fn word_bounds_at(&self, abs_row: usize, col: usize) -> (usize, usize) {
+        self.emulator
+            .lock()
+            .map(|e| e.word_bounds_at(abs_row, col))
+            .unwrap_or((0, 0))
+    }
+
+    /// Extracts plain UTF-8 text covered by `sel`.
+    pub fn extract_selection_text(&self, sel: TerminalSelection) -> String {
+        self.emulator
+            .lock()
+            .map(|e| e.extract_selection_text(sel))
+            .unwrap_or_default()
+    }
+
+    /// Plain text dump of the entire scrollback history plus visible screen.
+    pub fn full_scrollback_plain_text(&self) -> String {
+        self.emulator
+            .lock()
+            .map(|e| e.full_scrollback_plain_text())
+            .unwrap_or_default()
+    }
+
     pub fn snapshot(&self) -> TerminalSnapshot {
         let alive = self.is_alive();
         self.emulator
@@ -463,8 +634,14 @@ impl PtyTerminal {
                 cursor_col: 0,
                 cursor_visible: false,
                 title: None,
+                icon_name: None,
+                cwd: None,
+                bell_count: 0,
                 scroll_offset: 0,
                 max_scroll: 0,
+                view_start_abs_row: 0,
+                total_lines: 12,
+                alt_screen: false,
                 alive,
             })
     }

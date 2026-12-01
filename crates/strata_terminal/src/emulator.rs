@@ -17,6 +17,8 @@ pub struct CellStyle {
     pub italic: bool,
     pub underline: bool,
     pub inverse: bool,
+    /// Optional interned OSC 8 hyperlink index (`0` = none, `1..` = index + 1 in hyperlink table).
+    pub hyperlink_id: u16,
 }
 
 impl Default for CellStyle {
@@ -29,6 +31,7 @@ impl Default for CellStyle {
             italic: false,
             underline: false,
             inverse: false,
+            hyperlink_id: 0,
         }
     }
 }
@@ -49,12 +52,89 @@ impl Default for TermCell {
     }
 }
 
+/// Absolute grid coordinate across scrollback history + active screen (`abs_row = 0` is oldest line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TerminalGridPos {
+    pub abs_row: usize,
+    pub col: usize,
+}
+
+impl TerminalGridPos {
+    #[inline]
+    pub const fn new(abs_row: usize, col: usize) -> Self {
+        Self { abs_row, col }
+    }
+}
+
+/// Character-range selection across scrollback + screen lines (end column inclusive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSelection {
+    pub start: TerminalGridPos,
+    pub end: TerminalGridPos,
+}
+
+impl TerminalSelection {
+    #[inline]
+    pub const fn new(start: TerminalGridPos, end: TerminalGridPos) -> Self {
+        Self { start, end }
+    }
+
+    /// Returns `(min_pos, max_pos)` ordered top-to-bottom, left-to-right.
+    #[inline]
+    pub fn normalized(self) -> (TerminalGridPos, TerminalGridPos) {
+        if self.start <= self.end {
+            (self.start, self.end)
+        } else {
+            (self.end, self.start)
+        }
+    }
+
+    /// Returns whether cell `(abs_row, col)` lies inside this selection.
+    #[inline]
+    pub fn contains_cell(self, abs_row: usize, col: usize) -> bool {
+        let (a, b) = self.normalized();
+        if abs_row < a.abs_row || abs_row > b.abs_row {
+            return false;
+        }
+        if a.abs_row == b.abs_row {
+            col >= a.col && col <= b.col
+        } else if abs_row == a.abs_row {
+            col >= a.col
+        } else if abs_row == b.abs_row {
+            col <= b.col
+        } else {
+            true
+        }
+    }
+}
+
+/// Single search match across scrollback + screen lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSearchMatch {
+    pub abs_row: usize,
+    /// Start column (inclusive, 0-based).
+    pub start_col: usize,
+    /// End column (exclusive, 0-based).
+    pub end_col: usize,
+}
+
+/// Options controlling [`TerminalEmulator::search_text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TerminalSearchOptions {
+    pub case_sensitive: bool,
+    pub match_whole_word: bool,
+}
+
 /// Coalesced styled text run within a rendered terminal row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalSpanRun {
     pub text: String,
     pub style: CellStyle,
     pub is_cursor: bool,
+    /// Starting 0-based column of this run within its row.
+    pub start_col: usize,
+    /// Optional OSC 8 hyperlink URI active for this run.
+    pub hyperlink: Option<String>,
 }
 
 /// Snapshot of a terminal's visible viewport ready for fast DOM rendering.
@@ -67,8 +147,14 @@ pub struct TerminalSnapshot {
     pub cursor_col: usize,
     pub cursor_visible: bool,
     pub title: Option<String>,
+    pub icon_name: Option<String>,
+    pub cwd: Option<String>,
+    pub bell_count: u64,
     pub scroll_offset: usize,
     pub max_scroll: usize,
+    pub view_start_abs_row: usize,
+    pub total_lines: usize,
+    pub alt_screen: bool,
     pub alive: bool,
 }
 
@@ -102,10 +188,18 @@ pub struct TerminalEmulator {
     app_cursor_keys: bool,
     bracketed_paste: bool,
     title: Option<String>,
+    icon_name: Option<String>,
+    title_stack: Vec<Option<String>>,
+    icon_name_stack: Vec<Option<String>>,
+    cwd: Option<String>,
+    bell_count: u64,
+    hyperlinks: Vec<String>,
+    osc_fg_rgb: (u8, u8, u8),
+    osc_bg_rgb: (u8, u8, u8),
     scroll_offset: usize,
     state: ParserState,
     csi_buf: String,
-    osc_buf: String,
+    osc_bytes: Vec<u8>,
     utf8_buf: Vec<u8>,
 }
 
@@ -139,10 +233,18 @@ impl TerminalEmulator {
             app_cursor_keys: false,
             bracketed_paste: false,
             title: None,
+            icon_name: None,
+            title_stack: Vec::new(),
+            icon_name_stack: Vec::new(),
+            cwd: None,
+            bell_count: 0,
+            hyperlinks: Vec::new(),
+            osc_fg_rgb: (0xe2, 0xe8, 0xf0),
+            osc_bg_rgb: (0x0b, 0x0e, 0x14),
             scroll_offset: 0,
             state: ParserState::Ground,
             csi_buf: String::with_capacity(32),
-            osc_buf: String::with_capacity(64),
+            osc_bytes: Vec::with_capacity(128),
             utf8_buf: Vec::with_capacity(4),
         }
     }
@@ -165,6 +267,247 @@ impl TerminalEmulator {
 
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    pub fn icon_name(&self) -> Option<&str> {
+        self.icon_name.as_deref()
+    }
+
+    pub fn cwd(&self) -> Option<&str> {
+        self.cwd.as_deref()
+    }
+
+    pub fn bell_count(&self) -> u64 {
+        self.bell_count
+    }
+
+    pub fn max_scrollback(&self) -> usize {
+        self.max_scrollback
+    }
+
+    /// Dynamically updates the scrollback history cap, trimming oldest lines if needed.
+    pub fn set_max_scrollback(&mut self, max_lines: usize) {
+        self.max_scrollback = max_lines;
+        while self.scrollback.len() > self.max_scrollback {
+            self.scrollback.pop_front();
+        }
+        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
+    }
+
+    /// Sets the default foreground and background RGB colors answered to `OSC 10;?` / `OSC 11;?`.
+    pub fn set_osc_colors(&mut self, fg_rgb: (u8, u8, u8), bg_rgb: (u8, u8, u8)) {
+        self.osc_fg_rgb = fg_rgb;
+        self.osc_bg_rgb = bg_rgb;
+    }
+
+    /// Sets absolute scroll offset (`0` = live bottom, `max_scroll` = oldest scrollback top).
+    pub fn set_scroll_offset(&mut self, offset: usize) {
+        if self.alt_grid.is_some() {
+            return;
+        }
+        self.scroll_offset = offset.min(self.scrollback.len());
+    }
+
+    /// Scrolls the viewport so that `abs_row` is centered (or visible) on screen.
+    pub fn scroll_to_abs_row(&mut self, abs_row: usize) {
+        if self.alt_grid.is_some() {
+            return;
+        }
+        let total = self.scrollback.len() + self.rows;
+        if total <= self.rows {
+            self.scroll_offset = 0;
+            return;
+        }
+        let target_end = (abs_row + self.rows / 2 + 1).clamp(self.rows, total);
+        self.scroll_offset = total.saturating_sub(target_end).min(self.scrollback.len());
+    }
+
+    /// Soft Terminal Reset (`DECSTR` / `CSI ! p`): resets modes, SGR attributes, and scroll margins
+    /// without wiping screen contents or scrollback.
+    pub fn soft_reset(&mut self) {
+        self.cur_style = CellStyle::default();
+        self.cursor_visible = true;
+        self.app_cursor_keys = false;
+        self.bracketed_paste = false;
+        self.pending_wrap = false;
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows.saturating_sub(1);
+        self.saved_cursor = (0, 0, CellStyle::default());
+        self.state = ParserState::Ground;
+        self.csi_buf.clear();
+        self.osc_bytes.clear();
+        self.utf8_buf.clear();
+    }
+
+    /// Full Terminal Reset (`RIS` / `ESC c`): exits alternate screen, wipes scrollback & screen,
+    /// clears title stack & hyperlinks, and resets all terminal state.
+    pub fn hard_reset(&mut self) {
+        self.alt_grid = None;
+        self.alt_saved_cursor = (0, 0);
+        self.title_stack.clear();
+        self.icon_name_stack.clear();
+        self.hyperlinks.clear();
+        self.soft_reset();
+        self.clear_scrollback_and_screen();
+    }
+
+    fn row_cells(&self, abs_row: usize) -> Option<&[TermCell]> {
+        let sb_len = self.scrollback.len();
+        if abs_row < sb_len {
+            self.scrollback.get(abs_row).map(|v| v.as_slice())
+        } else {
+            self.grid.get(abs_row - sb_len).map(|v| v.as_slice())
+        }
+    }
+
+    /// Total line count across scrollback history + active screen.
+    pub fn total_line_count(&self) -> usize {
+        self.scrollback.len() + self.rows
+    }
+
+    /// Searches across all scrollback + screen lines for `query`, returning ordered match spans.
+    pub fn search_text(
+        &self,
+        query: &str,
+        options: TerminalSearchOptions,
+    ) -> Vec<TerminalSearchMatch> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let needle: Vec<char> = if options.case_sensitive {
+            query.chars().collect()
+        } else {
+            query.chars().flat_map(|c| c.to_lowercase()).collect()
+        };
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let is_word =
+            |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '/' || ch == '.';
+        let mut matches = Vec::new();
+        let total = self.total_line_count();
+        for abs_row in 0..total {
+            let Some(cells) = self.row_cells(abs_row) else {
+                continue;
+            };
+            let row_chars: Vec<char> = if options.case_sensitive {
+                cells.iter().map(|c| c.ch).collect()
+            } else {
+                cells
+                    .iter()
+                    .map(|c| c.ch.to_lowercase().next().unwrap_or(c.ch))
+                    .collect()
+            };
+            if row_chars.len() < needle.len() {
+                continue;
+            }
+            let mut col = 0usize;
+            while col + needle.len() <= row_chars.len() {
+                if row_chars[col..col + needle.len()] == needle[..] {
+                    let ok_word = if options.match_whole_word {
+                        let left_ok = col == 0 || !is_word(cells[col - 1].ch);
+                        let right_ok = col + needle.len() >= cells.len()
+                            || !is_word(cells[col + needle.len()].ch);
+                        left_ok && right_ok
+                    } else {
+                        true
+                    };
+                    if ok_word {
+                        matches.push(TerminalSearchMatch {
+                            abs_row,
+                            start_col: col,
+                            end_col: col + needle.len(),
+                        });
+                        col += needle.len();
+                        continue;
+                    }
+                }
+                col += 1;
+            }
+        }
+        matches
+    }
+
+    /// Computes inclusive `(start_col, end_col)` of the word at `(abs_row, col)` (for double-click selection).
+    pub fn word_bounds_at(&self, abs_row: usize, col: usize) -> (usize, usize) {
+        let Some(cells) = self.row_cells(abs_row) else {
+            return (0, 0);
+        };
+        if cells.is_empty() {
+            return (0, 0);
+        }
+        let c = col.min(cells.len() - 1);
+        let classify = |ch: char| -> u8 {
+            if ch.is_whitespace() {
+                0
+            } else if ch.is_alphanumeric()
+                || matches!(ch, '_' | '-' | '.' | '/' | ':' | '~' | '@')
+            {
+                1
+            } else {
+                2
+            }
+        };
+        let target = classify(cells[c].ch);
+        let mut lo = c;
+        while lo > 0 && classify(cells[lo - 1].ch) == target {
+            lo -= 1;
+        }
+        let mut hi = c;
+        while hi + 1 < cells.len() && classify(cells[hi + 1].ch) == target {
+            hi += 1;
+        }
+        (lo, hi)
+    }
+
+    /// Extracts plain UTF-8 text covered by `sel` across scrollback + screen lines.
+    pub fn extract_selection_text(&self, sel: TerminalSelection) -> String {
+        let (a, b) = sel.normalized();
+        let total = self.total_line_count();
+        if total == 0 || a.abs_row >= total {
+            return String::new();
+        }
+        let last_row = b.abs_row.min(total - 1);
+        let mut lines = Vec::with_capacity(last_row - a.abs_row + 1);
+        for r in a.abs_row..=last_row {
+            let Some(cells) = self.row_cells(r) else {
+                continue;
+            };
+            if cells.is_empty() {
+                lines.push(String::new());
+                continue;
+            }
+            let c0 = if r == a.abs_row {
+                a.col.min(cells.len() - 1)
+            } else {
+                0
+            };
+            let c1 = if r == last_row {
+                b.col.min(cells.len() - 1)
+            } else {
+                cells.len() - 1
+            };
+            if c0 > c1 {
+                lines.push(String::new());
+                continue;
+            }
+            let s: String = cells[c0..=c1].iter().map(|c| c.ch).collect();
+            lines.push(s.trim_end().to_string());
+        }
+        lines.join("\n")
+    }
+
+    /// Plain text dump of the entire scrollback history plus visible screen.
+    pub fn full_scrollback_plain_text(&self) -> String {
+        let mut out = Vec::with_capacity(self.scrollback.len() + self.rows);
+        for row in self.scrollback.iter().chain(self.grid.iter()) {
+            let s: String = row.iter().map(|c| c.ch).collect();
+            out.push(s.trim_end().to_string());
+        }
+        while out.last().is_some_and(|l| l.is_empty()) {
+            out.pop();
+        }
+        out.join("\n")
     }
 
     pub fn clear_scrollback_and_screen(&mut self) {
@@ -300,7 +643,10 @@ impl TerminalEmulator {
                     let next_tab = ((self.cursor_col / 8) + 1) * 8;
                     self.cursor_col = next_tab.min(self.cols - 1);
                 }
-                0x07 | 0x00 | 0x0e | 0x0f => {}
+                0x07 => {
+                    self.bell_count = self.bell_count.wrapping_add(1);
+                }
+                0x00 | 0x0e | 0x0f => {}
                 0x20..=0x7e => {
                     self.put_char(b as char);
                 }
@@ -316,7 +662,7 @@ impl TerminalEmulator {
                     self.state = ParserState::CsiParam;
                 }
                 b']' => {
-                    self.osc_buf.clear();
+                    self.osc_bytes.clear();
                     self.state = ParserState::OscString;
                 }
                 b'7' => {
@@ -345,9 +691,7 @@ impl TerminalEmulator {
                     self.state = ParserState::Ground;
                 }
                 b'c' => {
-                    self.clear_scrollback_and_screen();
-                    self.cur_style = CellStyle::default();
-                    self.state = ParserState::Ground;
+                    self.hard_reset();
                 }
                 b'(' | b')' | b'*' | b'+' | b'#' => {
                     self.state = ParserState::EscapeIntermediate;
@@ -383,24 +727,26 @@ impl TerminalEmulator {
             }
             ParserState::OscString => match b {
                 0x07 => {
-                    let osc = std::mem::take(&mut self.osc_buf);
+                    let raw = std::mem::take(&mut self.osc_bytes);
                     self.state = ParserState::Ground;
-                    self.execute_osc(&osc);
+                    let osc = String::from_utf8_lossy(&raw);
+                    self.execute_osc(&osc, replies);
                 }
                 0x1b => {
                     self.state = ParserState::OscEsc;
                 }
                 _ => {
-                    if self.osc_buf.len() < 512 {
-                        self.osc_buf.push(b as char);
+                    if self.osc_bytes.len() < 4096 {
+                        self.osc_bytes.push(b);
                     }
                 }
             },
             ParserState::OscEsc => {
-                let osc = std::mem::take(&mut self.osc_buf);
+                let raw = std::mem::take(&mut self.osc_bytes);
                 self.state = ParserState::Ground;
                 if b == b'\\' {
-                    self.execute_osc(&osc);
+                    let osc = String::from_utf8_lossy(&raw);
+                    self.execute_osc(&osc, replies);
                 }
             }
         }
@@ -727,19 +1073,67 @@ impl TerminalEmulator {
                 // Primary Device Attributes: VT220 with ANSI color
                 replies.extend_from_slice(b"\x1b[?62;1;2;6;9;15;22c");
             }
+            'p' if raw_params == "!" || raw_params.ends_with('!') => {
+                // DECSTR: Soft Terminal Reset
+                self.soft_reset();
+            }
+            't' if !is_private => {
+                // XTWINOPS title stack push/pop used by vim, htop, ssh, less (`CSI 22t` / `CSI 23t`).
+                let op = p_raw(0);
+                let which = nums.get(1).copied().unwrap_or(0);
+                match op {
+                    22 => {
+                        if which == 0 || which == 2 {
+                            if self.title_stack.len() >= 32 {
+                                self.title_stack.remove(0);
+                            }
+                            self.title_stack.push(self.title.clone());
+                        }
+                        if which == 0 || which == 1 {
+                            if self.icon_name_stack.len() >= 32 {
+                                self.icon_name_stack.remove(0);
+                            }
+                            self.icon_name_stack.push(self.icon_name.clone());
+                        }
+                    }
+                    23 => {
+                        if (which == 0 || which == 2) && !self.title_stack.is_empty() {
+                            if let Some(prev) = self.title_stack.pop() {
+                                self.title = prev;
+                            }
+                        }
+                        if (which == 0 || which == 1) && !self.icon_name_stack.is_empty() {
+                            if let Some(prev) = self.icon_name_stack.pop() {
+                                self.icon_name = prev;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
 
     fn apply_sgr(&mut self, nums: &[usize]) {
         if nums.is_empty() {
-            self.cur_style = CellStyle::default();
+            let hl = self.cur_style.hyperlink_id;
+            self.cur_style = CellStyle {
+                hyperlink_id: hl,
+                ..CellStyle::default()
+            };
             return;
         }
         let mut i = 0;
         while i < nums.len() {
             match nums[i] {
-                0 => self.cur_style = CellStyle::default(),
+                0 => {
+                    let hl = self.cur_style.hyperlink_id;
+                    self.cur_style = CellStyle {
+                        hyperlink_id: hl,
+                        ..CellStyle::default()
+                    };
+                }
                 1 => self.cur_style.bold = true,
                 2 => self.cur_style.dim = true,
                 3 => self.cur_style.italic = true,
@@ -794,17 +1188,73 @@ impl TerminalEmulator {
         }
     }
 
-    fn execute_osc(&mut self, osc: &str) {
-        if let Some((code, payload)) = osc.split_once(';') {
-            match code.trim() {
-                "0" | "2" => {
-                    let trimmed = payload.trim();
-                    if !trimmed.is_empty() {
-                        self.title = Some(trimmed.to_string());
-                    }
+    fn intern_hyperlink(&mut self, uri: &str) -> u16 {
+        let trimmed = uri.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        if let Some(pos) = self.hyperlinks.iter().position(|u| u == trimmed) {
+            return (pos + 1).min(u16::MAX as usize) as u16;
+        }
+        if self.hyperlinks.len() >= 512 {
+            // Bounded table: reset when full rather than growing unboundedly.
+            self.hyperlinks.clear();
+        }
+        self.hyperlinks.push(trimmed.to_string());
+        self.hyperlinks.len() as u16
+    }
+
+    fn execute_osc(&mut self, osc: &str, replies: &mut Vec<u8>) {
+        let Some((code, payload)) = osc.split_once(';') else {
+            return;
+        };
+        match code.trim() {
+            "0" => {
+                let trimmed = payload.trim();
+                if !trimmed.is_empty() {
+                    self.title = Some(trimmed.to_string());
+                    self.icon_name = Some(trimmed.to_string());
+                } else {
+                    self.title = None;
+                    self.icon_name = None;
                 }
-                _ => {}
             }
+            "1" => {
+                let trimmed = payload.trim();
+                self.icon_name = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            "2" => {
+                let trimmed = payload.trim();
+                self.title = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            "7" => {
+                if let Some(path) = parse_osc7_file_uri(payload.trim()) {
+                    self.cwd = Some(path);
+                }
+            }
+            "8" => {
+                // OSC 8 ; params ; URI ST
+                if let Some((_params, uri)) = payload.split_once(';') {
+                    self.cur_style.hyperlink_id = self.intern_hyperlink(uri);
+                } else {
+                    self.cur_style.hyperlink_id = 0;
+                }
+            }
+            "10" if payload.trim() == "?" => {
+                let (r, g, b) = self.osc_fg_rgb;
+                let resp = format!(
+                    "\x1b]10;rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x07"
+                );
+                replies.extend_from_slice(resp.as_bytes());
+            }
+            "11" if payload.trim() == "?" => {
+                let (r, g, b) = self.osc_bg_rgb;
+                let resp = format!(
+                    "\x1b]11;rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x07"
+                );
+                replies.extend_from_slice(resp.as_bytes());
+            }
+            _ => {}
         }
     }
 
@@ -837,6 +1287,7 @@ impl TerminalEmulator {
                     || cell.style.bg != TermColor::DefaultBg
                     || cell.style.inverse
                     || cell.style.underline
+                    || cell.style.hyperlink_id != 0
                 {
                     last_used = c_idx + 1;
                 }
@@ -857,15 +1308,25 @@ impl TerminalEmulator {
                 }
                 let mut s = String::with_capacity(if is_cur { 4 } else { 16 });
                 s.push(cell.ch);
+                let hyperlink = if cell.style.hyperlink_id > 0 {
+                    self.hyperlinks
+                        .get((cell.style.hyperlink_id - 1) as usize)
+                        .cloned()
+                } else {
+                    None
+                };
                 runs.push(TerminalSpanRun {
                     text: s,
                     style: cell.style,
                     is_cursor: is_cur,
+                    start_col: c_idx,
+                    hyperlink,
                 });
             }
             lines.push(runs);
         }
 
+        let alt_screen = self.alt_grid.is_some();
         TerminalSnapshot {
             cols: self.cols,
             rows: self.rows,
@@ -874,8 +1335,14 @@ impl TerminalEmulator {
             cursor_col: self.cursor_col,
             cursor_visible: self.cursor_visible && self.scroll_offset == 0 && alive,
             title: self.title.clone(),
+            icon_name: self.icon_name.clone(),
+            cwd: self.cwd.clone(),
+            bell_count: self.bell_count,
             scroll_offset: self.scroll_offset,
-            max_scroll: sb_len,
+            max_scroll: if alt_screen { 0 } else { sb_len },
+            view_start_abs_row: view_start,
+            total_lines: total,
+            alt_screen,
             alive,
         }
     }
@@ -890,5 +1357,35 @@ impl TerminalEmulator {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+/// Decodes an `OSC 7` `file://<host><percent-encoded-path>` URI into a clean UTF-8 path string.
+pub fn parse_osc7_file_uri(uri: &str) -> Option<String> {
+    let rest = uri
+        .strip_prefix("file://")
+        .or_else(|| uri.strip_prefix("FILE://"))?;
+    let path_start = rest.find('/')?;
+    let encoded = &rest[path_start..];
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(val) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                decoded.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let path = String::from_utf8_lossy(&decoded).into_owned();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
     }
 }

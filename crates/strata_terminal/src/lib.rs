@@ -15,28 +15,34 @@ pub mod theme;
 #[cfg(feature = "widget")]
 pub mod widget;
 
-pub use emulator::{CellStyle, TermCell, TerminalEmulator, TerminalSnapshot, TerminalSpanRun};
+pub use emulator::{
+    parse_osc7_file_uri, CellStyle, TermCell, TerminalEmulator, TerminalGridPos,
+    TerminalSearchMatch, TerminalSearchOptions, TerminalSelection, TerminalSnapshot,
+    TerminalSpanRun,
+};
 pub use keymap::dom_key_to_pty_bytes;
 pub use profile::TerminalProfile;
 pub use pty::{PtySpawnOptions, PtyTerminal};
-pub use theme::{TermColor, TerminalTheme};
+pub use theme::{TermColor, TerminalTheme, BUILTIN_THEME_PRESETS};
 #[cfg(feature = "widget")]
 pub use widget::{
-    render_terminal_widget, use_terminal, TerminalCursorStyle, TerminalHandle, TerminalOptions,
-    TerminalWidget,
+    compute_terminal_grid_size, render_terminal_widget, use_terminal, TerminalCursorStyle,
+    TerminalHandle, TerminalOptions, TerminalWidget,
 };
 
 pub mod prelude {
     pub use crate::emulator::{
-        CellStyle, TermCell, TerminalEmulator, TerminalSnapshot, TerminalSpanRun,
+        parse_osc7_file_uri, CellStyle, TermCell, TerminalEmulator, TerminalGridPos,
+        TerminalSearchMatch, TerminalSearchOptions, TerminalSelection, TerminalSnapshot,
+        TerminalSpanRun,
     };
     pub use crate::keymap::dom_key_to_pty_bytes;
     pub use crate::profile::TerminalProfile;
     pub use crate::pty::{PtySpawnOptions, PtyTerminal};
-    pub use crate::theme::{TermColor, TerminalTheme};
+    pub use crate::theme::{TermColor, TerminalTheme, BUILTIN_THEME_PRESETS};
     #[cfg(feature = "widget")]
     pub use crate::widget::{
-        render_terminal_widget, use_terminal, TerminalCursorStyle, TerminalHandle, TerminalOptions,
-        TerminalWidget,
+        compute_terminal_grid_size, render_terminal_widget, use_terminal, TerminalCursorStyle,
+        TerminalHandle, TerminalOptions, TerminalWidget,
     };
 }

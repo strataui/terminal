@@ -35,5 +35,11 @@ strata-style = { workspace = true, optional = true }
 libc = "0.2"
 
 [dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 strata-ui = { workspace = true }
 strata-ui-platform = { workspace = true }
+
+[[example]]
+name = "terminal_app"
+required-features = ["widget"]
